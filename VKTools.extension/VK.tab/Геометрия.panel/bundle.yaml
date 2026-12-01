@@ -1,0 +1,9 @@
+title: "Геометрия"
+author: "Богдан Терсков"
+layout:
+  - RotateMEP
+  - 01_Bloom
+  - 02_MoveAlign
+  - 03_Elbow
+  - 04_Disconnect
+  - 05_MoveConnect

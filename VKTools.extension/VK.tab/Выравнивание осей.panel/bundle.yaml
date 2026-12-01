@@ -1,0 +1,6 @@
+title: "Выравнивание осей"
+author: "Богдан Терсков"
+layout:
+  - 01_AlignHeight
+  - 02_VerticalPipe
+  - 03_IntersectAxesSimple
