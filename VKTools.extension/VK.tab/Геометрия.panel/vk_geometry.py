@@ -3,12 +3,14 @@
 from __future__ import division
 
 import math
+from collections import deque
 
 from Autodesk.Revit import DB
 from Autodesk.Revit.DB.Plumbing import Pipe, PipingSystemType
 from Autodesk.Revit.Exceptions import OperationCanceledException
-from Autodesk.Revit.UI import TaskDialog
+from Autodesk.Revit.UI import TaskDialog, TaskDialogCommonButtons, TaskDialogResult
 from Autodesk.Revit.UI.Selection import ISelectionFilter, ObjectType
+from System.Collections.Generic import List
 
 
 DISTANCE_TOL = 0.00033  # около 0,1 мм
@@ -16,6 +18,7 @@ ANGLE_TOL = 1.e-8
 PHYSICAL = (DB.ConnectorType.End, DB.ConnectorType.Curve, DB.ConnectorType.Physical)
 ROUND = DB.ConnectorProfileType.Round
 FLAT = (DB.ConnectorProfileType.Rectangular, DB.ConnectorProfileType.Oval)
+CONNECT_TITLE = u'Соединить коннекторы'
 
 
 class GeometryError(Exception):
@@ -75,10 +78,10 @@ def create_pipe(doc, system_id, type_id, base_level_id, start, end, diameter):
     return pipe
 
 
-def port_at(doc, owner_id, port_id):
+def port_at(doc, owner_id, port_id, allow_missing=False):
     cm = manager(doc.GetElement(owner_id))
     port = cm.Lookup(port_id) if cm is not None else None
-    if port is None:
+    if port is None and (cm is None or not allow_missing):
         raise GeometryError(u'Не удалось повторно найти коннектор.')
     return port
 
@@ -116,17 +119,19 @@ def snapshot(element, skip_id=None):
             for port in ports(element) if port.Id != skip_id]
 
 
-def verify_snapshot(doc, element_id, state, transform=None, expected_links=None):
+def verify_snapshot(doc, element_id, state, transform=None, expected_links=None, removed_curve_port=None):
     for port_id, frame, shape, dimensions, connected in state:
-        port = port_at(doc, element_id, port_id)
+        port = port_at(doc, element_id, port_id, allow_missing=port_id == removed_curve_port)
+        if port is None:
+            continue
         current = port.CoordinateSystem
         origin = frame.Origin if transform is None else transform.OfPoint(frame.Origin)
         expected_axes = (frame.BasisX, frame.BasisY, frame.BasisZ)
         if transform is not None:
             expected_axes = tuple(transform.OfVector(vector) for vector in expected_axes)
         current_axes = (current.BasisX, current.BasisY, current.BasisZ)
-        # Revit может пересчитать поперечные оси круглого конца прямой трубы.
-        if isinstance(port.Owner, Pipe):
+        # Поперечные оси круглого сечения MEP-кривой не задают её ориентацию.
+        if isinstance(port.Owner, DB.MEPCurve) and shape == ROUND:
             expected_axes, current_axes = expected_axes[-1:], current_axes[-1:]
         if (current.Origin.DistanceTo(origin) > DISTANCE_TOL
                 or any(a.DotProduct(b) < 1.0 - ANGLE_TOL
@@ -217,19 +222,14 @@ def repeat(uidoc, title, prepare, failure_message):
     while True:
         try:
             edit = prepare()
-            apply(uidoc.Document, title, edit, failure_message)
+            if edit is not None:
+                apply(uidoc.Document, title, edit, failure_message)
         except OperationCanceledException:
             return
         except GeometryError as error:
             TaskDialog.Show(title, error.args[0])
         except Exception:
             TaskDialog.Show(title, failure_message)
-
-
-def turn(doc, element_id, origin, direction, angle):
-    line = DB.Line.CreateBound(origin, origin.Add(direction))
-    DB.ElementTransformUtils.RotateElement(doc, element_id, line, angle)
-    return DB.Transform.CreateRotationAtPoint(direction, angle, origin)
 
 
 def align_axis(current, target):
@@ -239,7 +239,8 @@ def align_axis(current, target):
         return cross.Normalize(), math.atan2(cross.GetLength(), dot)
     if dot < 0:
         reference = DB.XYZ.BasisZ if abs(current.Z) < 0.9 else DB.XYZ.BasisX
-        return current.CrossProduct(reference).Normalize(), math.pi
+        vertical_axis = reference.Subtract(current.Multiply(reference.DotProduct(current)))
+        return vertical_axis.Normalize(), math.pi
     return None, 0.0
 
 
@@ -252,76 +253,157 @@ def profiles_match(fixed, moving):
     return True
 
 
-def prepare_move(uidoc, align):
-    doc = uidoc.Document
-    fixed, fixed_point = pick(uidoc, u'Выберите опорный элемент возле нужного коннектора')
-    moving, moving_point = pick(uidoc, u'Выберите перемещаемый элемент возле нужного коннектора',
-                                lambda element: element.Id != fixed.Id and ports(element))
-    first = pick_port(doc.ActiveView, ports(fixed), fixed_point)
-    second = pick_port(doc.ActiveView, ports(moving), moving_point)
-    if first.IsConnected or second.IsConnected:
-        raise GeometryError(u'Выбранный коннектор уже подключён. Укажите свободный конец.')
-    if first.Domain != second.Domain:
-        raise GeometryError(u'Коннекторы относятся к разным инженерным дисциплинам.')
-    if (first.Shape != second.Shape or not sizes(first)
-            or not same_sizes(sizes(first), sizes(second))):
-        raise GeometryError(u'Форма или размеры коннекторов не совпадают.')
-    if not align and not profiles_match(first, second):
-        raise GeometryError(u'Коннекторы направлены по-разному. Используйте «Переместить и выровнять».')
+def free_port(view, element, point):
+    candidates = [port for port in ports(element) if not port.IsConnected]
+    if not candidates:
+        raise GeometryError(u'У выбранного элемента нет свободных коннекторов.')
+    return pick_port(view, candidates, point)
 
-    fixed_id, moving_id = fixed.Id, moving.Id
-    first_id, second_id = first.Id, second.Id
-    target, origin = first.Origin, second.Origin
-    must_move = target.DistanceTo(origin) > DISTANCE_TOL
-    must_turn = align and not profiles_match(first, second)
-    if must_move or must_turn:
-        if moving.Pinned:
-            raise GeometryError(u'Перемещаемый элемент закреплён.')
-        if any(port.IsConnected for port in ports(moving)):
-            raise GeometryError(u'Перемещаемый элемент связан с сетью. Сначала разъедините его.')
+
+def moving_branch(moving, fixed, domain):
+    """Собрать фактически подключённые трубы и фитинги от выбранного конца."""
+    pending = deque([moving])
+    visited = {moving.Id.IntegerValue}
+    branch = []
+    while pending:
+        element = pending.popleft()
+        element_ports = ports(element)
+        if not element_ports:
+            raise GeometryError(u'Коннекторы элемента {} недоступны для переноса ветки.'.format(element.Id.IntegerValue))
+        branch.append(element)
+        for port in element_ports:
+            for other in links(port):
+                neighbor = other.Owner
+                if neighbor.Id == fixed.Id:
+                    raise GeometryError(u'Ветка ещё соединена с опорной частью. '
+                                        u'Разъедините стык элементов {} и {}.'.format(
+                                            element.Id.IntegerValue, fixed.Id.IntegerValue))
+                if port.Domain != domain or other.Domain != domain:
+                    raise GeometryError(u'Элемент {} подключён к другой инженерной сети. '
+                                        u'Этот стык нужно разъединить перед переносом.'.format(element.Id.IntegerValue))
+                if neighbor.Id.IntegerValue not in visited:
+                    visited.add(neighbor.Id.IntegerValue)
+                    pending.append(neighbor)
+    return branch
+
+
+def connection_rotation(moving, fixed):
+    rotation = DB.Transform.Identity
+    steps = []
+    if profiles_match(fixed, moving):
+        return rotation, steps
+
+    origin = moving.Origin
+    target_axis = axis(fixed).Negate()
+    direction, angle = align_axis(axis(moving), target_axis)
+    if direction is not None:
+        steps.append((direction, angle))
+        rotation = DB.Transform.CreateRotationAtPoint(direction, angle, origin)
+
+    if fixed.Shape in FLAT:
+        start_x = rotation.OfVector(moving.CoordinateSystem.BasisX)
+        end_x = fixed.CoordinateSystem.BasisX
+        if start_x.DotProduct(end_x) < 0:
+            end_x = end_x.Negate()
+        roll = math.atan2(target_axis.DotProduct(start_x.CrossProduct(end_x)), start_x.DotProduct(end_x))
+        if abs(roll) > 1.e-9:
+            steps.append((target_axis, roll))
+            correction = DB.Transform.CreateRotationAtPoint(target_axis, roll, origin)
+            rotation = correction.Multiply(rotation)
+    return rotation, steps
+
+
+def changes_drainage_slope(doc, rotation, element):
+    if not isinstance(element, Pipe) or not isinstance(element.Location, DB.LocationCurve):
+        return False
+    curve = element.Location.Curve
+    if not isinstance(curve, DB.Line):
+        return False
+    direction = curve.Direction
+    if abs(rotation.OfVector(direction).Z - direction.Z) <= 1.e-6:
+        return False
+    if 1.e-6 < abs(direction.Z) < 1.0 - 1.e-6:
+        return True
+    system_type = pipe_system_type(doc, element)
+    return (isinstance(system_type, PipingSystemType)
+            and system_type.SystemClassification == DB.MEPSystemClassification.Sanitary)
+
+
+def confirm_slope_change():
+    dialog = TaskDialog(CONNECT_TITLE)
+    dialog.MainInstruction = u'Поворот изменит уклон трубы.'
+    dialog.MainContent = u'Продолжить соединение с новым уклоном?'
+    dialog.CommonButtons = TaskDialogCommonButtons.Yes | TaskDialogCommonButtons.No
+    dialog.DefaultButton = TaskDialogResult.No
+    return dialog.Show() == TaskDialogResult.Yes
+
+
+def prepare_connect(uidoc):
+    doc = uidoc.Document
+    moving, moving_point = pick(uidoc, u'Выберите перемещаемый элемент возле свободного коннектора')
+    moving_port = free_port(doc.ActiveView, moving, moving_point)
+    fixed, fixed_point = pick(uidoc, u'Выберите опорный элемент возле свободного коннектора',
+                              lambda element: element.Id != moving.Id and ports(element))
+    fixed_port = free_port(doc.ActiveView, fixed, fixed_point)
+    if moving_port.Domain != fixed_port.Domain:
+        raise GeometryError(u'Коннекторы относятся к разным инженерным дисциплинам.')
+    if (moving_port.Shape != fixed_port.Shape or not sizes(moving_port)
+            or not same_sizes(sizes(moving_port), sizes(fixed_port))):
+        raise GeometryError(u'Форма или размеры коннекторов не совпадают.')
+
+    moving_id, fixed_id = moving.Id, fixed.Id
+    outgoing_id, target_id = moving_port.Id, fixed_port.Id
+    origin = moving_port.Origin
+    shift = fixed_port.Origin.Subtract(origin)
+    must_move = shift.GetLength() > DISTANCE_TOL
+    rotation, steps = connection_rotation(moving_port, fixed_port)
+    branch = moving_branch(moving, fixed, moving_port.Domain) if must_move or steps else [moving]
+    if must_move or steps:
+        for element in branch:
+            if element.Pinned or element.GroupId != DB.ElementId.InvalidElementId:
+                raise GeometryError(u'Элемент {} в перемещаемой ветке закреплён или входит в группу Revit.'.format(
+                    element.Id.IntegerValue))
+    if steps and any(changes_drainage_slope(doc, rotation, element) for element in branch):
+        if not confirm_slope_change():
+            return None
+
     fixed_state = snapshot(fixed)
-    moving_state = snapshot(moving)
-    first_frame, second_frame = first.CoordinateSystem, second.CoordinateSystem
-    shape = first.Shape
+    branch_states = [(element.Id, snapshot(element)) for element in branch]
+    transform = DB.Transform.CreateTranslation(shift).Multiply(rotation) if must_move else rotation
 
     def edit():
-        transform = DB.Transform.Identity
-        if must_turn:
-            target_axis = first_frame.BasisZ.Normalize().Negate()
-            direction, angle = align_axis(second_frame.BasisZ.Normalize(), target_axis)
-            if direction is not None:
-                transform = turn(doc, moving_id, origin, direction, angle)
-            if shape in FLAT:
-                start_x = transform.OfVector(second_frame.BasisX)
-                end_x = first_frame.BasisX
-                if start_x.DotProduct(end_x) < 0:
-                    end_x = end_x.Negate()
-                roll = math.atan2(target_axis.DotProduct(start_x.CrossProduct(end_x)),
-                                  start_x.DotProduct(end_x))
-                if abs(roll) > 1.e-9:
-                    transform = turn(doc, moving_id, origin, target_axis, roll).Multiply(transform)
-        if must_move:
-            offset = target.Subtract(origin)
-            DB.ElementTransformUtils.MoveElement(doc, moving_id, offset)
-            transform = DB.Transform.CreateTranslation(offset).Multiply(transform)
-        doc.Regenerate()
-        fixed_port = port_at(doc, fixed_id, first_id)
-        moving_port = port_at(doc, moving_id, second_id)
-        if (fixed_port.Origin.DistanceTo(moving_port.Origin) > DISTANCE_TOL
-                or not profiles_match(fixed_port, moving_port)):
+        if steps or must_move:
+            ids = List[DB.ElementId]()
+            for element_id, _ in branch_states:
+                ids.Add(element_id)
+            for direction, angle in steps:
+                line = DB.Line.CreateBound(origin, origin.Add(direction))
+                DB.ElementTransformUtils.RotateElements(doc, ids, line, angle)
+            if must_move:
+                DB.ElementTransformUtils.MoveElements(doc, ids, shift)
+            doc.Regenerate()
+
+        anchor = port_at(doc, fixed_id, target_id)
+        outgoing = port_at(doc, moving_id, outgoing_id)
+        if (anchor.Origin.DistanceTo(outgoing.Origin) > DISTANCE_TOL
+                or not profiles_match(anchor, outgoing)):
             raise GeometryError(u'Ограничения модели помешали совместить коннекторы.')
-        fixed_port.ConnectTo(moving_port)
+        outgoing.ConnectTo(anchor)
 
         def verify():
-            fixed_port = port_at(doc, fixed_id, first_id)
-            moving_port = port_at(doc, moving_id, second_id)
-            if not fixed_port.IsConnectedTo(moving_port):
+            anchor = port_at(doc, fixed_id, target_id)
+            outgoing = port_at(doc, moving_id, outgoing_id)
+            if not outgoing.IsConnectedTo(anchor):
                 raise GeometryError(u'Revit не смог напрямую соединить коннекторы.')
-            fixed_link = {(moving_id.IntegerValue, second_id)}
-            moving_link = {(fixed_id.IntegerValue, first_id)}
+            new_anchor_link = {(moving_id.IntegerValue, outgoing_id)}
+            new_branch_link = {(fixed_id.IntegerValue, target_id)}
             verify_snapshot(doc, fixed_id, fixed_state, expected_links=lambda index, refs:
-                            refs | fixed_link if index == first_id else refs)
-            verify_snapshot(doc, moving_id, moving_state, transform, lambda index, refs:
-                            refs | moving_link if index == second_id else refs)
+                            refs | new_anchor_link if index == target_id else refs)
+            for element_id, state in branch_states:
+                if element_id == moving_id:
+                    verify_snapshot(doc, element_id, state, transform, lambda index, refs:
+                                    refs | new_branch_link if index == outgoing_id else refs)
+                else:
+                    verify_snapshot(doc, element_id, state, transform)
         return verify
     return edit

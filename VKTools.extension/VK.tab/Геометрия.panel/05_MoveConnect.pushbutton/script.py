@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""VK Tools | Переместить и подключить. Автор: Богдан Терсков."""
+"""VK Tools | Соединить коннекторы. Автор: Богдан Терсков."""
 import os
 import sys
 
@@ -9,10 +9,10 @@ panel_path = os.path.dirname(os.path.dirname(__file__))
 if panel_path not in sys.path:
     sys.path.append(panel_path)
 
-from vk_geometry import prepare_move, repeat
+from vk_geometry import CONNECT_TITLE, prepare_connect, repeat
 
 
 if __name__ == '__main__':
     uidoc = __revit__.ActiveUIDocument
-    repeat(uidoc, u'Переместить и подключить', lambda: prepare_move(uidoc, False),
-           u'Revit отклонил перемещение или подключение. Проверьте ограничения и типы систем.')
+    repeat(uidoc, CONNECT_TITLE, lambda: prepare_connect(uidoc),
+           u'Revit не смог переместить ветку или соединить коннекторы. Проверьте ограничения и типы систем.')
