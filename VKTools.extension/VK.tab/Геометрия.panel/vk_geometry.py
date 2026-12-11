@@ -261,26 +261,21 @@ def free_port(view, element, point):
 
 
 def moving_branch(moving, fixed, domain):
-    """Собрать фактически подключённые трубы и фитинги от выбранного конца."""
+    """Вернуть ветку для переноса целиком, если она свободна от опор и ограничений."""
     pending = deque([moving])
     visited = {moving.Id.IntegerValue}
     branch = []
     while pending:
         element = pending.popleft()
         element_ports = ports(element)
-        if not element_ports:
-            raise GeometryError(u'Коннекторы элемента {} недоступны для переноса ветки.'.format(element.Id.IntegerValue))
+        if not element_ports or element.Pinned or element.GroupId != DB.ElementId.InvalidElementId:
+            return None
         branch.append(element)
         for port in element_ports:
             for other in links(port):
                 neighbor = other.Owner
-                if neighbor.Id == fixed.Id:
-                    raise GeometryError(u'Ветка ещё соединена с опорной частью. '
-                                        u'Разъедините стык элементов {} и {}.'.format(
-                                            element.Id.IntegerValue, fixed.Id.IntegerValue))
-                if port.Domain != domain or other.Domain != domain:
-                    raise GeometryError(u'Элемент {} подключён к другой инженерной сети. '
-                                        u'Этот стык нужно разъединить перед переносом.'.format(element.Id.IntegerValue))
+                if neighbor.Id == fixed.Id or port.Domain != domain or other.Domain != domain:
+                    return None
                 if neighbor.Id.IntegerValue not in visited:
                     visited.add(neighbor.Id.IntegerValue)
                     pending.append(neighbor)
@@ -338,6 +333,25 @@ def confirm_slope_change():
     return dialog.Show() == TaskDialogResult.Yes
 
 
+def joined_to(anchor, outgoing):
+    """Проверить прямой стык или фитинг, который создал Revit между концами."""
+    if outgoing.IsConnectedTo(anchor):
+        if (link_keys(outgoing) == {(anchor.Owner.Id.IntegerValue, anchor.Id)}
+                and anchor.Origin.DistanceTo(outgoing.Origin) <= DISTANCE_TOL
+                and profiles_match(anchor, outgoing)):
+            return {(outgoing.Owner.Id.IntegerValue, outgoing.Id)}
+    else:
+        anchor_peers, outgoing_peers = links(anchor), links(outgoing)
+        if len(anchor_peers) == len(outgoing_peers) == 1:
+            fitting = anchor_peers[0].Owner
+            if (isinstance(fitting, DB.FamilyInstance) and fitting.Id == outgoing_peers[0].Owner.Id
+                    and anchor_peers[0].Id != outgoing_peers[0].Id):
+                pair = {(anchor.Owner.Id.IntegerValue, anchor.Id), (outgoing.Owner.Id.IntegerValue, outgoing.Id)}
+                if set().union(*(link_keys(port) for port in ports(fitting))) == pair:
+                    return {(fitting.Id.IntegerValue, anchor_peers[0].Id)}
+    raise GeometryError(u'Revit не соединил выбранные коннекторы.')
+
+
 def prepare_connect(uidoc):
     doc = uidoc.Document
     moving, moving_point = pick(uidoc, u'Выберите перемещаемый элемент возле свободного коннектора')
@@ -353,57 +367,69 @@ def prepare_connect(uidoc):
 
     moving_id, fixed_id = moving.Id, fixed.Id
     outgoing_id, target_id = moving_port.Id, fixed_port.Id
-    origin = moving_port.Origin
-    shift = fixed_port.Origin.Subtract(origin)
-    must_move = shift.GetLength() > DISTANCE_TOL
+    must_move = fixed_port.Origin.DistanceTo(moving_port.Origin) > DISTANCE_TOL
     rotation, steps = connection_rotation(moving_port, fixed_port)
-    branch = moving_branch(moving, fixed, moving_port.Domain) if must_move or steps else [moving]
+    move_set = [moving]
+    checked = {moving_id: moving}
     if must_move or steps:
-        for element in branch:
-            if element.Pinned or element.GroupId != DB.ElementId.InvalidElementId:
-                raise GeometryError(u'Элемент {} в перемещаемой ветке закреплён или входит в группу Revit.'.format(
-                    element.Id.IntegerValue))
-    if steps and any(changes_drainage_slope(doc, rotation, element) for element in branch):
+        if moving.Pinned or moving.GroupId != DB.ElementId.InvalidElementId:
+            raise GeometryError(u'Выбранный для переноса элемент закреплён или входит в группу Revit.')
+        branch = moving_branch(moving, fixed, moving_port.Domain)
+        if branch is not None:
+            move_set = branch
+            checked = {element.Id: element for element in branch}
+        else:
+            # Перенос одного элемента позволяет Revit подогнать соседние трубы и фитинги.
+            for port in ports(moving):
+                for other in links(port):
+                    checked[other.Owner.Id] = other.Owner
+    if steps and any(changes_drainage_slope(doc, rotation, element) for element in move_set):
         if not confirm_slope_change():
             return None
 
     fixed_state = snapshot(fixed)
-    branch_states = [(element.Id, snapshot(element)) for element in branch]
-    transform = DB.Transform.CreateTranslation(shift).Multiply(rotation) if must_move else rotation
+    old_links = []
+    for element_id, element in checked.items():
+        if element_id != fixed_id:
+            for port in ports(element):
+                refs = link_keys(port)
+                if refs:
+                    old_links.append((element_id, port.Id, refs))
+    ids = List[DB.ElementId]()
+    for element in move_set:
+        ids.Add(element.Id)
 
     def edit():
-        if steps or must_move:
-            ids = List[DB.ElementId]()
-            for element_id, _ in branch_states:
-                ids.Add(element_id)
-            for direction, angle in steps:
-                line = DB.Line.CreateBound(origin, origin.Add(direction))
-                DB.ElementTransformUtils.RotateElements(doc, ids, line, angle)
-            if must_move:
-                DB.ElementTransformUtils.MoveElements(doc, ids, shift)
+        for direction, angle in steps:
+            pivot = port_at(doc, moving_id, outgoing_id).Origin
+            line = DB.Line.CreateBound(pivot, pivot.Add(direction))
+            DB.ElementTransformUtils.RotateElements(doc, ids, line, angle)
             doc.Regenerate()
 
         anchor = port_at(doc, fixed_id, target_id)
         outgoing = port_at(doc, moving_id, outgoing_id)
-        if (anchor.Origin.DistanceTo(outgoing.Origin) > DISTANCE_TOL
-                or not profiles_match(anchor, outgoing)):
-            raise GeometryError(u'Ограничения модели помешали совместить коннекторы.')
-        outgoing.ConnectTo(anchor)
+        shift = anchor.Origin.Subtract(outgoing.Origin)
+        if shift.GetLength() > DISTANCE_TOL:
+            DB.ElementTransformUtils.MoveElements(doc, ids, shift)
+            doc.Regenerate()
+            anchor = port_at(doc, fixed_id, target_id)
+            outgoing = port_at(doc, moving_id, outgoing_id)
+        if anchor.IsConnected or outgoing.IsConnected:
+            joined_to(anchor, outgoing)
+        else:
+            if (anchor.Origin.DistanceTo(outgoing.Origin) > DISTANCE_TOL
+                    or not profiles_match(anchor, outgoing)):
+                raise GeometryError(u'Revit не смог совместить выбранные коннекторы с учётом геометрии трассы.')
+            outgoing.ConnectTo(anchor)
 
         def verify():
             anchor = port_at(doc, fixed_id, target_id)
             outgoing = port_at(doc, moving_id, outgoing_id)
-            if not outgoing.IsConnectedTo(anchor):
-                raise GeometryError(u'Revit не смог напрямую соединить коннекторы.')
-            new_anchor_link = {(moving_id.IntegerValue, outgoing_id)}
-            new_branch_link = {(fixed_id.IntegerValue, target_id)}
+            new_anchor_link = joined_to(anchor, outgoing)
             verify_snapshot(doc, fixed_id, fixed_state, expected_links=lambda index, refs:
                             refs | new_anchor_link if index == target_id else refs)
-            for element_id, state in branch_states:
-                if element_id == moving_id:
-                    verify_snapshot(doc, element_id, state, transform, lambda index, refs:
-                                    refs | new_branch_link if index == outgoing_id else refs)
-                else:
-                    verify_snapshot(doc, element_id, state, transform)
+            for element_id, port_id, refs in old_links:
+                if link_keys(port_at(doc, element_id, port_id)) != refs:
+                    raise GeometryError(u'Revit изменил существующий стык элемента {}.'.format(element_id.IntegerValue))
         return verify
     return edit
